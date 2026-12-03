@@ -3,18 +3,17 @@
 # omarchy:summary=Print the Omarchy Server setup steps still to do, one per line
 # omarchy:hidden=true
 
-# storage is done once a network mount is configured in /etc/fstab or as a
-# mount unit, or the owner marked it with omarchy-done mark server-storage.
-# backups is done once the backup setup marks server-backups. agent is done
-# once a default coding agent is chosen and installed.
+# Finish setup stays minimal: Tailscale, Backups, and Agent.
+# Cloudflare Tunnel and Alerts are optional in the main menu without nagging.
 
-network_mounts() {
-  awk '$1 !~ /^#/ && $3 ~ /^(nfs|nfs4|cifs|smb3|fuse\.sshfs|sshfs)$/ { found = 1 } END { exit !found }' /etc/fstab 2>/dev/null ||
-    compgen -G "/etc/systemd/system/*.mount" >/dev/null
+tailscale_connected() {
+  systemctl is-enabled --quiet tailscaled.service 2>/dev/null &&
+    systemctl is-active --quiet tailscaled.service 2>/dev/null &&
+    timeout 2 tailscale status >/dev/null 2>&1
 }
 
-network_mounts || omarchy-done check server-storage || echo storage
-omarchy-done check server-backups || echo backups
+tailscale_connected || omarchy-done check server-tailscale || echo tailscale
+omarchy-done check server-backups || [[ -f /etc/omarchy/backup.conf ]] || echo backups
 
 agent=$(omarchy-default-agent)
 [[ -n $agent ]] && omarchy-cmd-present "$agent" || echo agent

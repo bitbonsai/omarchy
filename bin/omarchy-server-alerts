@@ -1,0 +1,151 @@
+#!/bin/bash
+
+# omarchy:summary=Send optional ntfy alerts when Omarchy Server health checks fail
+# omarchy:args=[setup [topic-url]|check|test|disable|status]
+# omarchy:examples=omarchy-server-alerts setup | omarchy-server-alerts test | omarchy-server-alerts check
+
+set -euo pipefail
+
+ALERTS_CONF="${OMARCHY_ALERTS_CONF:-$HOME/.config/omarchy/alerts.conf}"
+ALERTS_STATE="${OMARCHY_ALERTS_STATE:-$HOME/.local/state/omarchy/alerts-last}"
+USER_SYSTEMD_DIR="${OMARCHY_USER_SYSTEMD_DIR:-$HOME/.config/systemd/user}"
+
+load_conf() {
+  [[ -r $ALERTS_CONF ]] || return 1
+  # shellcheck disable=SC1090
+  source "$ALERTS_CONF"
+  [[ -n ${NTFY_URL:-} ]]
+}
+
+send_ntfy() {
+  local title=$1 priority=$2 body=$3
+  curl -fsSL --max-time 10 \
+    -H "Title: $title" \
+    -H "Priority: $priority" \
+    -d "$body" \
+    "$NTFY_URL" >/dev/null
+}
+
+install_timer() {
+  local self
+  self=$(realpath -- "${BASH_SOURCE[0]}")
+  mkdir -p "$USER_SYSTEMD_DIR"
+  cat >"$USER_SYSTEMD_DIR/omarchy-alerts.service" <<EOF
+[Unit]
+Description=Check Omarchy Server health and send ntfy alerts
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $self check
+EOF
+  cat >"$USER_SYSTEMD_DIR/omarchy-alerts.timer" <<EOF
+[Unit]
+Description=Check Omarchy Server health every 5 minutes
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable --now omarchy-alerts.timer
+}
+
+cmd_setup() {
+  local url="${1:-}" host rand
+  host=$(hostname -s 2>/dev/null || hostname)
+  rand=$(dd if=/dev/urandom bs=128 count=1 2>/dev/null | LC_ALL=C tr -dc 'a-z0-9' | cut -c1-10)
+
+  if [[ -z $url ]]; then
+    local default_url="https://ntfy.sh/omarchy-${host}-${rand}"
+    if [[ -r $ALERTS_CONF ]]; then
+      load_conf && default_url="$NTFY_URL"
+    fi
+    if command -v gum >/dev/null 2>&1; then
+      url=$(gum input --prompt "ntfy topic URL: " --value "$default_url") || return 1
+    else
+      read -r -p "ntfy topic URL [$default_url]: " url || return 1
+      url=${url:-$default_url}
+    fi
+  fi
+  [[ -n $url ]] || { echo "No ntfy URL given." >&2; return 1; }
+
+  mkdir -p "$(dirname "$ALERTS_CONF")"
+  cat >"$ALERTS_CONF" <<EOF
+NTFY_URL=$url
+EOF
+  chmod 600 "$ALERTS_CONF"
+  NTFY_URL=$url
+
+  install_timer
+  if send_ntfy "$host: alerts enabled" "default" "Omarchy Server will notify you here if a service goes down, backups fail or go stale, disk fills up, or SMART warns."; then
+    echo "✓ Alerts enabled via $NTFY_URL (test notification sent)."
+  else
+    echo "⚠ Saved $NTFY_URL and enabled timer, but the test notification failed." >&2
+    return 1
+  fi
+}
+
+cmd_check() {
+  load_conf || return 0
+  local host out problems prev=""
+  host=$(hostname -s 2>/dev/null || hostname)
+  out=$(omarchy-status 2>/dev/null || true)
+  problems=$(printf '%s\n' "$out" | sed -n 's/^⚠ //p')
+
+  mkdir -p "$(dirname "$ALERTS_STATE")"
+  [[ -r $ALERTS_STATE ]] && prev=$(<"$ALERTS_STATE")
+
+  if [[ -n $problems ]]; then
+    if [[ $problems != "$prev" ]]; then
+      send_ntfy "$host: health alert" "high" "$problems" || return 1
+      printf '%s\n' "$problems" >"$ALERTS_STATE"
+    fi
+  elif [[ -n $prev ]]; then
+    send_ntfy "$host: all clear" "default" "All Omarchy Server health checks are green again." || return 1
+    rm -f "$ALERTS_STATE"
+  fi
+}
+
+cmd_test() {
+  load_conf || { echo "Alerts are not set up. Run: omarchy-server-alerts setup" >&2; return 1; }
+  local host
+  host=$(hostname -s 2>/dev/null || hostname)
+  send_ntfy "$host: test alert" "default" "Test notification from Omarchy Server."
+  echo "✓ Test notification sent to $NTFY_URL."
+}
+
+cmd_disable() {
+  systemctl --user disable --now omarchy-alerts.timer 2>/dev/null || true
+  rm -f -- \
+    "$USER_SYSTEMD_DIR/omarchy-alerts.service" \
+    "$USER_SYSTEMD_DIR/omarchy-alerts.timer" \
+    "$ALERTS_CONF" \
+    "$ALERTS_STATE"
+  systemctl --user daemon-reload 2>/dev/null || true
+  echo "✓ Alerts disabled."
+}
+
+cmd_status() {
+  if load_conf; then
+    echo "Enabled: $NTFY_URL"
+  else
+    echo "Not configured"
+    return 1
+  fi
+}
+
+case "${1:-status}" in
+  setup) cmd_setup "${2:-}" ;;
+  check) cmd_check ;;
+  test) cmd_test ;;
+  disable) cmd_disable ;;
+  status) cmd_status ;;
+  *)
+    echo "Usage: omarchy-server-alerts [setup [topic-url]|check|test|disable|status]" >&2
+    exit 1
+    ;;
+esac

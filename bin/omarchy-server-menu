@@ -77,6 +77,24 @@ preview_pane() {
         printf '  %s○%s %s\n' "$amber" "$reset" "$s"
       done
       ;;
+    install)
+      printf '%s\n\n' "$(pill_amber "Install")"
+      printf '  %sCurated self-hosted apps as rootless containers.%s\n\n' "$dim" "$reset"
+      printf '  Home        Immich · Jellyfin · Home Assistant · Vaultwarden\n'
+      printf '  Web         Caddy · Cloudflare Tunnel · Static site\n'
+      printf '  Databases   PostgreSQL · MySQL · Valkey\n'
+      printf '  Monitoring  Uptime Kuma · Custom compose file\n\n'
+      printf '  %sData lives in ~/services/<app>. Tailscale-only until published.%s\n' "$dim" "$reset"
+      ;;
+    alerts)
+      printf '%s\n\n' "$(pill_amber "Alerts")"
+      if [[ -r ${OMARCHY_ALERTS_CONF:-$HOME/.config/omarchy/alerts.conf} ]]; then
+        printf '  %s\n\n' "$(pill_green "● ntfy enabled")"
+        printf '  %s\n' "$(sed -n 's/^NTFY_URL=//p' "${OMARCHY_ALERTS_CONF:-$HOME/.config/omarchy/alerts.conf}")"
+      else
+        printf '  %sOptional push alerts via ntfy for down services,\n  failed or stale backups, filling disk, and SMART warnings.%s\n' "$dim" "$reset"
+      fi
+      ;;
     services)
       local count failed badge
       count=$(systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | wc -l)
@@ -291,10 +309,12 @@ main_rows() {
 
   steps=$(omarchy-server-setup-steps | wc -l)
   if (( steps == 1 )); then
-    row "" "Finish setup" "1 step left" setup i
+    row "" "Finish setup" "1 step left" setup
   elif (( steps > 1 )); then
-    row "" "Finish setup" "$steps steps left" setup i
+    row "" "Finish setup" "$steps steps left" setup
   fi
+
+  row "󰏖" "Install" "›" install i
 
   down=$(omarchy-server-update-watch down | wc -l)
   if (( down )); then
@@ -304,6 +324,11 @@ main_rows() {
   fi
   row "" "Network" "›" network n
   row "" "Storage and backups" "›" storage b
+  if [[ -r ${OMARCHY_ALERTS_CONF:-$HOME/.config/omarchy/alerts.conf} ]]; then
+    row "" "Alerts" "ntfy enabled" alerts
+  else
+    row "" "Alerts" "optional · ntfy" alerts
+  fi
   row "󰚩" "Agent" "" agent a
   row "" "Updates" "$updates" updates u
   row "" "Fleet" "" fleet f
@@ -327,66 +352,111 @@ setup_menu() {
   choice=$(
     while read -r step; do
       case $step in
-        storage) row "" "Storage" "network mounts" storage ;;
-        backups) row "" "Backups" "" backups ;;
+        tailscale) row "" "Tailscale" "private network & MagicDNS" tailscale ;;
+        backups) row "" "Backups" "restic off-disk backups" backups ;;
         agent) row "" "Agent" "choose a coding agent" agent ;;
       esac
     done < <(omarchy-server-setup-steps) | pick open --header "$(crumb_header "Finish setup")"
   ) || return
 
   case $choice in
-    storage | backups) storage_menu ;;
+    tailscale)
+      run_padded --header "$(crumb "Finish setup" "Tailscale")" omarchy-install-service-tailscale && omarchy-done mark server-tailscale
+      pause
+      ;;
+    backups) storage_menu ;;
     agent) agent_menu ;;
   esac
 }
 
+system_services_menu() {
+  local choice unit state
+  while :; do
+    choice=$(
+      systemctl list-units --type=service --state=running,failed --no-legend --plain |
+        while read -r unit _ _ state _; do row "" "${unit%.service}" "$state" "system:$unit"; done |
+        pick open --header "$(crumb_header "Services" "System services")"
+    ) || return
+    unit_menu "${choice%%:*}" "${choice#*:}"
+  done
+}
+
 services_menu() {
-  local choice kind unit
+  local choice kind unit state sys_count published
 
   while :; do
+    sys_count=$(systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | wc -l)
     choice=$(
       {
         while read -r kind unit; do
           [[ $kind == "mount" ]] && continue
           row "" "${unit%.service}" "down since the update" "$kind:$unit"
         done < <(omarchy-server-update-watch down)
-        systemctl --user list-units --type=service --state=running,failed --no-legend --plain |
-          while read -r unit _ _ state _; do row "" "${unit%.service}" "$state, user" "user:$unit"; done
-        systemctl list-units --type=service --state=running,failed --no-legend --plain |
-          while read -r unit _ _ state _; do row "" "${unit%.service}" "$state" "system:$unit"; done
+        systemctl --user list-units --type=service --state=running,failed --no-legend --plain 2>/dev/null |
+          while read -r unit _ _ state _; do
+            local name="${unit%.service}" note="$state"
+            if [[ -r ${OMARCHY_TUNNEL_ROUTES:-$HOME/.config/omarchy/tunnel-routes} ]]; then
+              published=$(awk -F'\t' -v a="$name" '$1 == a { print "https://" $2; exit }' "${OMARCHY_TUNNEL_ROUTES:-$HOME/.config/omarchy/tunnel-routes}")
+              [[ -n $published ]] && note="$state · $published"
+            fi
+            row "" "$name" "$note" "user:$unit"
+          done
+        row "" "System services" "$sys_count running ›" "group:system"
       } | pick open --header "$(crumb_header "Services")"
     ) || return
 
-    unit_menu "${choice%%:*}" "${choice#*:}"
+    if [[ $choice == "group:system" ]]; then
+      system_services_menu
+    else
+      unit_menu "${choice%%:*}" "${choice#*:}"
+    fi
   done
 }
 
 unit_menu() {
-  local scope=$1 unit=$2 choice
+  local scope=$1 unit=$2 choice name="${2%.service}" app_meta port="" published=""
   local systemctl=(systemctl) restart=(sudo systemctl) journal=(journalctl)
 
   if [[ $scope == "user" ]]; then
     systemctl+=(--user)
     restart=(systemctl --user)
     journal+=(--user)
+    app_meta="${OMARCHY_SERVICES_DIR:-$HOME/services}/$name/.omarchy-app"
+    if [[ -r $app_meta ]]; then
+      port=$(sed -n 's/^PORT=//p' "$app_meta")
+    fi
+    if [[ -r ${OMARCHY_TUNNEL_ROUTES:-$HOME/.config/omarchy/tunnel-routes} ]]; then
+      published=$(awk -F'\t' -v a="$name" '$1 == a { print $2; exit }' "${OMARCHY_TUNNEL_ROUTES:-$HOME/.config/omarchy/tunnel-routes}")
+    fi
   fi
 
   choice=$({
     row "" "Status" "" status
     row "" "Logs" "" logs
     row "" "Restart" "" restart
-  } | pick open --header "$(crumb_header "Services" "${unit%.service}")") || return
+    row "" "Stop" "" stop
+    if [[ $scope == "user" && -n $port ]]; then
+      if [[ -n $published ]]; then
+        row "" "Unpublish" "https://$published" unpublish
+      else
+        row "" "Publish via Cloudflare Tunnel" "zero open ports" publish
+      fi
+    fi
+  } | pick open --header "$(crumb_header "Services" "$name")") || return
 
   case $choice in
-    status) page "status:${unit%.service}" "${systemctl[@]}" status "$unit" ;;
+    status) page "status:$name" "${systemctl[@]}" status "$unit" ;;
     logs)
       if in_popup; then
-        open_tab "logs:${unit%.service}" "${journal[*]} -u $(printf '%q' "$unit") -f"
+        open_tab "logs:$name" "${journal[*]} -u $(printf '%q' "$unit") -f"
       else
         "${journal[@]}" -u "$unit" -e
       fi
       ;;
     restart) run_padded "${restart[@]}" restart "$unit"; pause ;;
+    stop) run_padded "${restart[@]}" stop "$unit"; pause ;;
+    publish) run_padded --header "$(crumb "Services" "$name" "Publish")" omarchy-tunnel publish "$name" "$port"; pause ;;
+    unpublish) run_padded --header "$(crumb "Services" "$name" "Unpublish")" omarchy-tunnel unpublish "$name"; pause ;;
   esac
 }
 
@@ -412,7 +482,14 @@ network_menu() {
       firewall) page firewall sudo ufw status verbose ;;
       tailscale) page tailscale tailscale status ;;
       tailscale-install) run_padded omarchy-install-service-tailscale; pause ;;
-      tunnel) tunnel_setup; pause ;;
+      tunnel)
+        if [[ -r ${OMARCHY_TUNNEL_CONF:-$HOME/.config/omarchy/tunnel.conf} ]]; then
+          page tunnel omarchy-tunnel status
+        else
+          run_padded --header "$(crumb "Network" "Cloudflare tunnel")" omarchy-tunnel setup
+          pause
+        fi
+        ;;
     esac
   done
 }
@@ -557,11 +634,11 @@ agent_menu() {
   if [[ -z $agent ]] || omarchy-cmd-missing "$agent"; then
     while :; do
       choice=$({
+        row "" "Pi" "default · OpenAI / sol 6.1" pi
         row "" "Anthropic" "Claude Code" claude
         row "" "OpenAI" "Codex" codex
         row "" "OpenCode Go" "device-code auth, SSH-friendly" opencode
         row "" "API key" "OpenRouter, Fireworks, DeepSeek…" apikey
-        row "" "Pi" "bring your own / multi-provider" pi
         row "" "Copy from desktop" "omarchy agent account copy" copy
         row "" "Other harness…" "all 25 harnesses" other
       } | pick choose --header "$(crumb_header "Agent")") || return
@@ -582,6 +659,31 @@ agent_menu() {
   omarchy-agent --inline
 }
 
+alerts_menu() {
+  local choice
+  while :; do
+    choice=$({
+      if [[ -r ${OMARCHY_ALERTS_CONF:-$HOME/.config/omarchy/alerts.conf} ]]; then
+        row "" "Send test alert" "" test
+        row "" "Change ntfy topic" "" setup
+        row "" "Disable alerts" "" disable
+      else
+        row "" "Enable ntfy alerts" "services, backups, disk, SMART" setup
+      fi
+    } | pick open --header "$(crumb_header "Alerts")") || return
+
+    case $choice in
+      setup) run_padded --header "$(crumb "Alerts" "Setup")" omarchy-server-alerts setup; pause ;;
+      test) run_padded --header "$(crumb "Alerts" "Test")" omarchy-server-alerts test; pause ;;
+      disable) run_padded --header "$(crumb "Alerts" "Disable")" omarchy-server-alerts disable; pause ;;
+    esac
+  done
+}
+
+install_menu() {
+  omarchy-server-install || pause
+}
+
 fleet_menu() {
   omarchy-fleet || pause
 }
@@ -589,9 +691,11 @@ fleet_menu() {
 run_section() {
   case $1 in
     setup) setup_menu ;;
+    install) install_menu ;;
     services) services_menu ;;
     network) network_menu ;;
     storage) storage_menu ;;
+    alerts) alerts_menu ;;
     agent) agent_menu ;;
     updates)
       if in_popup; then
@@ -623,7 +727,7 @@ while :; do
   choice=$(tail -n +2 <<<"$raw")
 
   case $key in
-    alt-i) choice=setup ;;
+    alt-i) choice=install ;;
     alt-s) choice=services ;;
     alt-n) choice=network ;;
     alt-b) choice=storage ;;

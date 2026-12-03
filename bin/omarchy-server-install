@@ -1,0 +1,477 @@
+#!/bin/bash
+
+# omarchy:summary=Install curated self-hosted apps as rootless Podman Quadlets
+# omarchy:args=[list|<app>|compose <file>]
+# omarchy:examples=omarchy-server-install | omarchy-server-install vaultwarden | omarchy-server-install uptime-kuma
+
+set -euo pipefail
+
+SERVICES_DIR="${OMARCHY_SERVICES_DIR:-$HOME/services}"
+QUADLET_DIR="${OMARCHY_QUADLET_DIR:-$HOME/.config/containers/systemd}"
+USER_SYSTEMD_DIR="${OMARCHY_USER_SYSTEMD_DIR:-$HOME/.config/systemd/user}"
+
+amber=$'\e[33m' green=$'\e[32m' dim=$'\e[2m' reset=$'\e[0m'
+
+tailscale_ip() {
+  tailscale ip -4 2>/dev/null | head -1 || true
+}
+
+# Print PublishPort lines for localhost + Tailscale only (never 0.0.0.0).
+bind_ports() {
+  local host_port=$1 container_port=$2 ts
+  printf 'PublishPort=127.0.0.1:%s:%s\n' "$host_port" "$container_port"
+  ts=$(tailscale_ip)
+  if [[ -n $ts ]]; then
+    printf 'PublishPort=%s:%s:%s\n' "$ts" "$host_port" "$container_port"
+  fi
+}
+
+random_secret() {
+  dd if=/dev/urandom bs=256 count=1 2>/dev/null | LC_ALL=C tr -dc 'a-zA-Z0-9' | cut -c1-32
+}
+
+write_meta() {
+  local name=$1 title=$2 category=$3 port=$4
+  mkdir -p "$SERVICES_DIR/$name"
+  cat >"$SERVICES_DIR/$name/.omarchy-app" <<EOF
+NAME=$name
+TITLE=$title
+CATEGORY=$category
+PORT=$port
+EOF
+}
+
+start_quadlet() {
+  local name=$1 port=$2 ts host
+  systemctl --user daemon-reload
+  systemctl --user start "${name}.service"
+  ts=$(tailscale_ip)
+  host=$(hostname -s 2>/dev/null || hostname)
+  echo
+  printf '%s✓ %s is running.%s\n' "$green" "$name" "$reset"
+  if [[ -n $port ]]; then
+    if [[ -n $ts ]]; then
+      printf '  Tailscale:  http://%s:%s  (or http://%s:%s)\n' "$host" "$port" "$ts" "$port"
+    else
+      printf '  Local:      http://127.0.0.1:%s\n' "$port"
+    fi
+    printf '  Data:       %s/%s\n' "$SERVICES_DIR" "$name"
+    printf '  Publish:    omarchy tunnel publish %s %s\n' "$name" "$port"
+  fi
+}
+
+install_app() {
+  local app=$1
+  mkdir -p "$QUADLET_DIR" "$SERVICES_DIR"
+
+  case "$app" in
+    vaultwarden)
+      mkdir -p "$SERVICES_DIR/vaultwarden/data"
+      write_meta vaultwarden "Vaultwarden" "Home" 8222
+      cat >"$QUADLET_DIR/vaultwarden.container" <<EOF
+[Unit]
+Description=Vaultwarden password manager
+After=network-online.target
+
+[Container]
+Image=docker.io/vaultwarden/server:latest
+AutoUpdate=registry
+$(bind_ports 8222 80)
+Volume=$SERVICES_DIR/vaultwarden/data:/data:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet vaultwarden 8222
+      ;;
+
+    jellyfin)
+      mkdir -p "$SERVICES_DIR/jellyfin"/{config,cache,media}
+      write_meta jellyfin "Jellyfin" "Home" 8096
+      cat >"$QUADLET_DIR/jellyfin.container" <<EOF
+[Unit]
+Description=Jellyfin media server
+After=network-online.target
+
+[Container]
+Image=docker.io/jellyfin/jellyfin:latest
+AutoUpdate=registry
+$(bind_ports 8096 8096)
+Volume=$SERVICES_DIR/jellyfin/config:/config:Z
+Volume=$SERVICES_DIR/jellyfin/cache:/cache:Z
+Volume=$SERVICES_DIR/jellyfin/media:/media:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet jellyfin 8096
+      ;;
+
+    homeassistant)
+      mkdir -p "$SERVICES_DIR/homeassistant/config"
+      write_meta homeassistant "Home Assistant" "Home" 8123
+      cat >"$QUADLET_DIR/homeassistant.container" <<EOF
+[Unit]
+Description=Home Assistant
+After=network-online.target
+
+[Container]
+Image=ghcr.io/home-assistant/home-assistant:stable
+AutoUpdate=registry
+$(bind_ports 8123 8123)
+Volume=$SERVICES_DIR/homeassistant/config:/config:Z
+Environment=TZ=$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet homeassistant 8123
+      ;;
+
+    immich)
+      mkdir -p "$SERVICES_DIR/immich"/{library,postgres}
+      local db_pass
+      db_pass=$(random_secret)
+      cat >"$SERVICES_DIR/immich/immich.env" <<EOF
+DB_PASSWORD=$db_pass
+DB_USERNAME=postgres
+DB_DATABASE_NAME=immich
+DB_HOSTNAME=127.0.0.1
+REDIS_HOSTNAME=127.0.0.1
+UPLOAD_LOCATION=$SERVICES_DIR/immich/library
+EOF
+      chmod 600 "$SERVICES_DIR/immich/immich.env"
+      write_meta immich "Immich" "Home" 2283
+      cat >"$QUADLET_DIR/immich-postgres.container" <<EOF
+[Unit]
+Description=Immich Postgres database
+After=network-online.target
+
+[Container]
+Image=ghcr.io/immich-app/postgres:14-vectorchord0.3.0-pgvectors0.2.0
+Network=host
+EnvironmentFile=$SERVICES_DIR/immich/immich.env
+Environment=POSTGRES_USER=postgres
+Environment=POSTGRES_DB=immich
+Environment=POSTGRES_PASSWORD=$db_pass
+Volume=$SERVICES_DIR/immich/postgres:/var/lib/postgresql/data:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      cat >"$QUADLET_DIR/immich-redis.container" <<EOF
+[Unit]
+Description=Immich Valkey cache
+After=network-online.target
+
+[Container]
+Image=docker.io/valkey/valkey:8-alpine
+Network=host
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      cat >"$QUADLET_DIR/immich.container" <<EOF
+[Unit]
+Description=Immich photo library
+After=network-online.target immich-postgres.service immich-redis.service
+Requires=immich-postgres.service immich-redis.service
+
+[Container]
+Image=ghcr.io/immich-app/immich-server:release
+AutoUpdate=registry
+$(bind_ports 2283 2283)
+EnvironmentFile=$SERVICES_DIR/immich/immich.env
+Volume=$SERVICES_DIR/immich/library:/usr/src/app/upload:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet immich 2283
+      ;;
+
+    uptime-kuma)
+      mkdir -p "$SERVICES_DIR/uptime-kuma/data"
+      write_meta uptime-kuma "Uptime Kuma" "Monitoring" 3001
+      cat >"$QUADLET_DIR/uptime-kuma.container" <<EOF
+[Unit]
+Description=Uptime Kuma monitoring
+After=network-online.target
+
+[Container]
+Image=docker.io/louislam/uptime-kuma:1
+AutoUpdate=registry
+$(bind_ports 3001 3001)
+Volume=$SERVICES_DIR/uptime-kuma/data:/app/data:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet uptime-kuma 3001
+      ;;
+
+    caddy)
+      mkdir -p "$SERVICES_DIR/caddy"/{config,data,site}
+      if [[ ! -f $SERVICES_DIR/caddy/Caddyfile ]]; then
+        cat >"$SERVICES_DIR/caddy/Caddyfile" <<'EOF'
+:8080 {
+  root * /srv
+  file_server
+}
+EOF
+      fi
+      if [[ ! -f $SERVICES_DIR/caddy/site/index.html ]]; then
+        printf '<h1>Omarchy Server</h1>\n' >"$SERVICES_DIR/caddy/site/index.html"
+      fi
+      write_meta caddy "Caddy" "Web" 8080
+      cat >"$QUADLET_DIR/caddy.container" <<EOF
+[Unit]
+Description=Caddy web server and reverse proxy
+After=network-online.target
+
+[Container]
+Image=docker.io/library/caddy:2-alpine
+AutoUpdate=registry
+$(bind_ports 8080 8080)
+Volume=$SERVICES_DIR/caddy/Caddyfile:/etc/caddy/Caddyfile:Z
+Volume=$SERVICES_DIR/caddy/site:/srv:Z
+Volume=$SERVICES_DIR/caddy/data:/data:Z
+Volume=$SERVICES_DIR/caddy/config:/config:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet caddy 8080
+      ;;
+
+    static-site)
+      mkdir -p "$SERVICES_DIR/static-site/public"
+      if [[ ! -f $SERVICES_DIR/static-site/public/index.html ]]; then
+        printf '<!doctype html><h1>Hello from Omarchy Server</h1>\n' >"$SERVICES_DIR/static-site/public/index.html"
+      fi
+      write_meta static-site "Static site" "Web" 8081
+      cat >"$QUADLET_DIR/static-site.container" <<EOF
+[Unit]
+Description=Static site server (Caddy)
+After=network-online.target
+
+[Container]
+Image=docker.io/library/caddy:2-alpine
+AutoUpdate=registry
+$(bind_ports 8081 80)
+Volume=$SERVICES_DIR/static-site/public:/usr/share/caddy:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet static-site 8081
+      ;;
+
+    cloudflare-tunnel)
+      omarchy-tunnel setup
+      ;;
+
+    postgres)
+      mkdir -p "$SERVICES_DIR/postgres/data"
+      local pg_pass
+      pg_pass=$(random_secret)
+      cat >"$SERVICES_DIR/postgres/postgres.env" <<EOF
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=$pg_pass
+POSTGRES_DB=app
+EOF
+      chmod 600 "$SERVICES_DIR/postgres/postgres.env"
+      write_meta postgres "PostgreSQL" "Databases" 5432
+      cat >"$QUADLET_DIR/postgres.container" <<EOF
+[Unit]
+Description=PostgreSQL database
+After=network-online.target
+
+[Container]
+Image=docker.io/library/postgres:17-alpine
+AutoUpdate=registry
+$(bind_ports 5432 5432)
+EnvironmentFile=$SERVICES_DIR/postgres/postgres.env
+Volume=$SERVICES_DIR/postgres/data:/var/lib/postgresql/data:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet postgres 5432
+      echo "  Credentials: $SERVICES_DIR/postgres/postgres.env"
+      ;;
+
+    mysql)
+      mkdir -p "$SERVICES_DIR/mysql/data"
+      local my_pass
+      my_pass=$(random_secret)
+      cat >"$SERVICES_DIR/mysql/mysql.env" <<EOF
+MYSQL_ROOT_PASSWORD=$my_pass
+MYSQL_DATABASE=app
+EOF
+      chmod 600 "$SERVICES_DIR/mysql/mysql.env"
+      write_meta mysql "MySQL" "Databases" 3306
+      cat >"$QUADLET_DIR/mysql.container" <<EOF
+[Unit]
+Description=MySQL database
+After=network-online.target
+
+[Container]
+Image=docker.io/library/mysql:8.4
+AutoUpdate=registry
+$(bind_ports 3306 3306)
+EnvironmentFile=$SERVICES_DIR/mysql/mysql.env
+Volume=$SERVICES_DIR/mysql/data:/var/lib/mysql:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet mysql 3306
+      echo "  Credentials: $SERVICES_DIR/mysql/mysql.env"
+      ;;
+
+    valkey | redis)
+      mkdir -p "$SERVICES_DIR/valkey/data"
+      write_meta valkey "Valkey (Redis)" "Databases" 6379
+      cat >"$QUADLET_DIR/valkey.container" <<EOF
+[Unit]
+Description=Valkey (Redis-compatible) cache
+After=network-online.target
+
+[Container]
+Image=docker.io/valkey/valkey:8-alpine
+AutoUpdate=registry
+$(bind_ports 6379 6379)
+Volume=$SERVICES_DIR/valkey/data:/data:Z
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+      start_quadlet valkey 6379
+      ;;
+
+    compose)
+      install_compose "${2:-}"
+      ;;
+
+    *)
+      echo "Unknown app: $app" >&2
+      return 1
+      ;;
+  esac
+}
+
+install_compose() {
+  local src=${1:-} name
+  if [[ -z $src ]]; then
+    src=$(gum input --prompt "Compose file: " --placeholder "./compose.yml") || return 1
+  fi
+  [[ -f $src ]] || { echo "Compose file not found: $src" >&2; return 1; }
+  name=$(basename "$(dirname "$(realpath "$src")")")
+  name=${name,,}
+  name=${name//[^a-z0-9-]/-}
+  if command -v gum >/dev/null 2>&1; then
+    name=$(gum input --prompt "Service name: " --value "$name") || return 1
+  fi
+  [[ -n $name ]] || { echo "No service name given." >&2; return 1; }
+
+  mkdir -p "$SERVICES_DIR/$name" "$USER_SYSTEMD_DIR"
+  cp -- "$src" "$SERVICES_DIR/$name/compose.yml"
+  write_meta "$name" "$name (compose)" "Custom" ""
+  cat >"$USER_SYSTEMD_DIR/${name}.service" <<EOF
+[Unit]
+Description=Compose stack $name
+After=network-online.target
+
+[Service]
+WorkingDirectory=$SERVICES_DIR/$name
+ExecStart=/usr/bin/podman compose -f $SERVICES_DIR/$name/compose.yml up
+ExecStop=/usr/bin/podman compose -f $SERVICES_DIR/$name/compose.yml down
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable --now "${name}.service"
+  printf '%s✓ Compose stack %s started from %s/%s/compose.yml.%s\n' "$green" "$name" "$SERVICES_DIR" "$name" "$reset"
+}
+
+catalog_rows() {
+  printf '%s\t%s\t%s\t%s\n' \
+    "immich" "Home · Immich" "Self-hosted photo & video library" "2283" \
+    "jellyfin" "Home · Jellyfin" "Media server for movies, TV & music" "8096" \
+    "homeassistant" "Home · Home Assistant" "Local smart-home automation" "8123" \
+    "vaultwarden" "Home · Vaultwarden" "Bitwarden-compatible password vault" "8222" \
+    "caddy" "Web · Caddy" "Reverse proxy & web server" "8080" \
+    "cloudflare-tunnel" "Web · Cloudflare Tunnel" "Publish apps over HTTPS, zero open ports" "" \
+    "static-site" "Web · Static site" "Serve a folder of HTML/CSS/JS" "8081" \
+    "postgres" "Databases · PostgreSQL" "Relational database (Postgres 17)" "5432" \
+    "mysql" "Databases · MySQL" "Relational database (MySQL 8.4)" "3306" \
+    "valkey" "Databases · Valkey (Redis)" "In-memory cache & queue" "6379" \
+    "uptime-kuma" "Monitoring · Uptime Kuma" "Status page & service uptime alerts" "3001" \
+    "compose" "Custom · From a compose file" "Run a compose.yml as a systemd service" ""
+}
+
+pick_app() {
+  local choice
+  choice=$(
+    catalog_rows | while IFS=$'\t' read -r id label desc port; do
+      local status=""
+      if [[ -f $SERVICES_DIR/$id/.omarchy-app ]]; then
+        status=" ${green}installed${reset}"
+      elif [[ $id == "cloudflare-tunnel" && -f ${OMARCHY_TUNNEL_CONF:-$HOME/.config/omarchy/tunnel.conf} ]]; then
+        status=" ${green}configured${reset}"
+      fi
+      printf '%-30s %s%s%s%s\t%s\n' "$label" "$dim" "$desc" "$reset" "$status" "$id"
+    done | fzf --ansi --layout=reverse --height=100% --padding="0,1" --info=hidden --no-separator \
+      --delimiter=$'\t' --with-nth=1 --prompt="❯ " --ghost="Search apps…" --pointer="▌" --gutter=" " \
+      --color="pointer:#e0af68,fg+:#e0af68,bg+:#24283b,hl:#e0af68,hl+:#e0af68,border:#3b3526,separator:#24283b,prompt:#e0af68,ghost:#565f89" \
+      --header="${amber}Install${reset}  ${dim}rootless containers · Tailscale-only by default · included in backups${reset}" \
+      --footer="↵ install     esc back"
+  ) || return 0
+  local id=${choice#*$'\t'}
+  [[ -n $id ]] && install_app "$id"
+}
+
+case "${1:-}" in
+  "") pick_app ;;
+  list) catalog_rows ;;
+  *) install_app "$@" ;;
+esac

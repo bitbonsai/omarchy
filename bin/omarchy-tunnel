@@ -1,0 +1,209 @@
+#!/bin/bash
+
+# omarchy:summary=Manage Cloudflare Tunnel and publish local services over HTTPS
+# omarchy:args=[setup [domain]|publish <app> <port> [subdomain]|unpublish <app>|list|status]
+# omarchy:examples=omarchy tunnel setup | omarchy tunnel publish immich 2283 | omarchy tunnel list
+
+set -euo pipefail
+
+TUNNEL_CONF="${OMARCHY_TUNNEL_CONF:-$HOME/.config/omarchy/tunnel.conf}"
+TUNNEL_ROUTES="${OMARCHY_TUNNEL_ROUTES:-$HOME/.config/omarchy/tunnel-routes}"
+CF_DIR="${OMARCHY_CLOUDFLARED_DIR:-$HOME/.cloudflared}"
+CF_CONFIG="$CF_DIR/config.yml"
+USER_SYSTEMD_DIR="${OMARCHY_USER_SYSTEMD_DIR:-$HOME/.config/systemd/user}"
+
+ensure_cloudflared() {
+  if command -v cloudflared >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "Installing cloudflared..."
+  if sudo pacman -S --noconfirm --needed cloudflared 2>/dev/null; then
+    return 0
+  fi
+  if command -v yay >/dev/null 2>&1; then
+    yay -S --noconfirm --needed cloudflared
+  else
+    echo "Could not install cloudflared. Install it with: sudo pacman -S cloudflared" >&2
+    return 1
+  fi
+}
+
+load_conf() {
+  [[ -r $TUNNEL_CONF ]] || return 1
+  # shellcheck disable=SC1090
+  source "$TUNNEL_CONF"
+  [[ -n ${DOMAIN:-} && -n ${TUNNEL_NAME:-} && -n ${TUNNEL_ID:-} ]]
+}
+
+write_cf_config() {
+  local creds="$CF_DIR/${TUNNEL_ID}.json" _app fqdn port
+  mkdir -p "$CF_DIR"
+  {
+    printf 'tunnel: %s\n' "$TUNNEL_ID"
+    printf 'credentials-file: %s\n' "$creds"
+    printf 'ingress:\n'
+    if [[ -r $TUNNEL_ROUTES ]]; then
+      while IFS=$'\t' read -r _app fqdn port; do
+        [[ -n $fqdn && -n $port ]] || continue
+        printf '  - hostname: %s\n' "$fqdn"
+        printf '    service: http://127.0.0.1:%s\n' "$port"
+      done <"$TUNNEL_ROUTES"
+    fi
+    printf '  - service: http_status:404\n'
+  } >"$CF_CONFIG"
+}
+
+install_user_unit() {
+  mkdir -p "$USER_SYSTEMD_DIR"
+  cat >"$USER_SYSTEMD_DIR/cloudflared.service" <<EOF
+[Unit]
+Description=Cloudflare Tunnel (Omarchy Server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$(command -v cloudflared) tunnel --no-autoupdate --config $CF_CONFIG run
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable --now cloudflared.service
+}
+
+cmd_setup() {
+  local domain="${1:-}" host tunnel_name tunnel_id
+  ensure_cloudflared
+
+  if [[ ! -f $CF_DIR/cert.pem ]]; then
+    echo "Authorize Cloudflare in your browser (no token to copy):"
+    cloudflared tunnel login
+  fi
+
+  host=$(hostname -s 2>/dev/null || hostname)
+  tunnel_name="omarchy-${host}"
+
+  tunnel_id=$(cloudflared tunnel list --output json 2>/dev/null |
+    jq -r --arg n "$tunnel_name" '.[] | select(.name == $n and (.deleted_at == null or .deleted_at == "")) | .id' | head -1)
+  if [[ -z $tunnel_id ]]; then
+    cloudflared tunnel create "$tunnel_name"
+    tunnel_id=$(cloudflared tunnel list --output json 2>/dev/null |
+      jq -r --arg n "$tunnel_name" '.[] | select(.name == $n and (.deleted_at == null or .deleted_at == "")) | .id' | head -1)
+  fi
+  [[ -n $tunnel_id ]] || { echo "Could not determine tunnel ID for $tunnel_name." >&2; return 1; }
+
+  if [[ -z $domain ]]; then
+    if command -v gum >/dev/null 2>&1; then
+      domain=$(gum input --prompt "Domain: " --placeholder "yourdomain.com") || return 1
+    else
+      read -r -p "Domain (e.g. yourdomain.com): " domain || return 1
+    fi
+  fi
+  domain=${domain#https://}
+  domain=${domain#http://}
+  domain=${domain%/}
+  [[ -n $domain ]] || { echo "No domain given." >&2; return 1; }
+
+  mkdir -p "$(dirname "$TUNNEL_CONF")"
+  cat >"$TUNNEL_CONF" <<EOF
+DOMAIN=$domain
+TUNNEL_NAME=$tunnel_name
+TUNNEL_ID=$tunnel_id
+EOF
+  chmod 644 "$TUNNEL_CONF"
+
+  DOMAIN=$domain TUNNEL_NAME=$tunnel_name TUNNEL_ID=$tunnel_id
+  write_cf_config
+  install_user_unit
+
+  echo "✓ Cloudflare Tunnel ready for *.$domain ($tunnel_name, zero open firewall ports)."
+}
+
+cmd_publish() {
+  local app=${1:-} port=${2:-} sub=${3:-} fqdn tmp
+  [[ -n $app && -n $port ]] || {
+    echo "Usage: omarchy tunnel publish <app> <port> [subdomain]" >&2
+    return 1
+  }
+  if ! load_conf; then
+    cmd_setup || return 1
+    load_conf
+  fi
+
+  sub=${sub:-$app}
+  fqdn="${sub}.${DOMAIN}"
+
+  mkdir -p "$(dirname "$TUNNEL_ROUTES")"
+  tmp=$(mktemp)
+  if [[ -r $TUNNEL_ROUTES ]]; then
+    awk -F'\t' -v a="$app" -v f="$fqdn" '$1 != a && $2 != f' "$TUNNEL_ROUTES" >"$tmp"
+  fi
+  printf '%s\t%s\t%s\n' "$app" "$fqdn" "$port" >>"$tmp"
+  mv -f "$tmp" "$TUNNEL_ROUTES"
+
+  write_cf_config
+  cloudflared tunnel route dns --overwrite-dns "$TUNNEL_NAME" "$fqdn"
+  systemctl --user restart cloudflared.service
+
+  echo "✓ Published $app at https://$fqdn -> 127.0.0.1:$port"
+}
+
+cmd_unpublish() {
+  local target=${1:-} tmp
+  [[ -n $target ]] || {
+    echo "Usage: omarchy tunnel unpublish <app-or-fqdn>" >&2
+    return 1
+  }
+  load_conf || { echo "Cloudflare Tunnel is not set up." >&2; return 1; }
+
+  if [[ -r $TUNNEL_ROUTES ]]; then
+    tmp=$(mktemp)
+    awk -F'\t' -v t="$target" '$1 != t && $2 != t' "$TUNNEL_ROUTES" >"$tmp"
+    mv -f "$tmp" "$TUNNEL_ROUTES"
+  fi
+
+  write_cf_config
+  systemctl --user restart cloudflared.service 2>/dev/null || true
+  echo "✓ Unpublished $target."
+}
+
+cmd_list() {
+  if ! load_conf; then
+    echo "Cloudflare Tunnel is not set up. Run: omarchy tunnel setup"
+    return 0
+  fi
+  echo "Tunnel: $TUNNEL_NAME (*.$DOMAIN)"
+  if [[ ! -s $TUNNEL_ROUTES ]]; then
+    echo "No services published yet."
+    return 0
+  fi
+  while IFS=$'\t' read -r app fqdn port; do
+    [[ -n $app ]] || continue
+    printf '  %-18s https://%-32s -> 127.0.0.1:%s\n' "$app" "$fqdn" "$port"
+  done <"$TUNNEL_ROUTES"
+}
+
+cmd_status() {
+  if ! load_conf; then
+    echo "Not set up"
+    return 1
+  fi
+  cmd_list
+  echo
+  systemctl --user status cloudflared.service --no-pager -n 10 || true
+}
+
+case "${1:-status}" in
+  setup) cmd_setup "${2:-}" ;;
+  publish) cmd_publish "${2:-}" "${3:-}" "${4:-}" ;;
+  unpublish) cmd_unpublish "${2:-}" ;;
+  list) cmd_list ;;
+  status) cmd_status ;;
+  *)
+    echo "Usage: omarchy tunnel [setup [domain]|publish <app> <port> [subdomain]|unpublish <app>|list|status]" >&2
+    exit 1
+    ;;
+esac
