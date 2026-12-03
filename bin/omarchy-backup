@@ -814,6 +814,7 @@ create_backup() {
 RESTORED=()
 FAILED=()
 DECLINED=()
+RESTORED_OUTSIDE_HOME=()
 
 restored() { RESTORED+=("✓ $1"); }
 failed() { FAILED+=("⚠ $1"); }
@@ -968,6 +969,11 @@ restore_items() {
     credentials) report_place "$status" "mount credentials $dest" ;;
     system-unit) report_place "$status" "system unit ${dest##*/}" ;;
     esac
+    if (( status == 0 )) && [[ $kind == "bind" || $kind == "env" || $kind == "cloudflared" ]]; then
+      if [[ $dest != "$OWNER_HOME" && $dest != "$OWNER_HOME"/* && -e $dest ]]; then
+        RESTORED_OUTSIDE_HOME+=("$dest")
+      fi
+    fi
   done <"$M/items"
 }
 
@@ -1142,8 +1148,11 @@ restore_backup() {
   restore_docker_quadlets
   restore_volumes
   if [[ $old_uid != "$OWNER_UID" || $old_gid != "$OWNER_GID" ]]; then
-    chown -hR --from="$old_uid" "$OWNER_UID" -- "$OWNER_HOME"
-    chown -hR --from=":$old_gid" ":$OWNER_GID" -- "$OWNER_HOME"
+    local remap_target
+    for remap_target in "$OWNER_HOME" "${RESTORED_OUTSIDE_HOME[@]}"; do
+      chown -hR --from="$old_uid" "$OWNER_UID" -- "$remap_target"
+      chown -hR --from=":$old_gid" ":$OWNER_GID" -- "$remap_target"
+    done
     restored "ownership moved from $old_uid:$old_gid to $OWNER_UID:$OWNER_GID"
   fi
   restore_fstab

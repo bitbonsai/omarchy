@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # omarchy:summary=Open a shell or agent on another machine on Tailscale
-# omarchy:args=[list|key|auth <host>|ssh <host>|agent <host>|update <host>]
-# omarchy:examples=omarchy fleet | omarchy fleet list | omarchy fleet key | omarchy fleet auth nas | omarchy fleet ssh nas | omarchy fleet agent nas | omarchy fleet update nas
+# omarchy:args=[list|key|auth <host>|revoke <host>|ssh <host>|agent <host>|update <host>]
+# omarchy:examples=omarchy fleet | omarchy fleet list | omarchy fleet key | omarchy fleet auth nas | omarchy fleet revoke nas | omarchy fleet ssh nas | omarchy fleet agent nas | omarchy fleet update nas
 
 # Lists the other machines on this machine's tailnet in a type-to-filter list.
 # Enter opens a shell, Ctrl+A starts the inline agent there, Ctrl+U runs an
@@ -14,6 +14,7 @@
 set -euo pipefail
 
 FLEET_KEY="${OMARCHY_FLEET_KEY:-$HOME/.ssh/omarchy_fleet}"
+HEALTH_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy/fleet-health"
 
 green=$'\e[32m' red=$'\e[31m' amber=$'\e[33m' dim=$'\e[2m' reset=$'\e[0m'
 
@@ -70,12 +71,19 @@ peers() {
 }
 
 format_row() {
-  local host=$1 state=$2 os=${3:-} pad=$(( 28 - ${#1} )) label=$state
+  local host=$1 state=$2 os=${3:-} pad=$(( 28 - ${#1} )) label=$state health="" badge=""
   (( pad < 2 )) && pad=2
   [[ -n $os ]] && label="$state · $os"
 
   if [[ $state == "online" ]]; then
-    printf '%s●%s %s%*s%s%s%s\t%s\t%s\n' "$green" "$reset" "$host" "$pad" "" "$green" "$label" "$reset" "$host" "$state"
+    if [[ -r $HEALTH_CACHE/$host ]]; then
+      health=$(<"$HEALTH_CACHE/$host")
+      case $health in
+        ok) badge=" ${green}✓${reset}" ;;
+        warn) badge=" ${amber}⚠${reset}" ;;
+      esac
+    fi
+    printf '%s●%s %s%*s%s%s%s%s\t%s\t%s\n' "$green" "$reset" "$host" "$pad" "" "$green" "$label" "$reset" "$badge" "$host" "$state"
   else
     printf '%s●%s %s%s%*s%s%s\t%s\t%s\n' "$red" "$reset" "$dim" "$host" "$pad" "" "$label" "$reset" "$host" "$state"
   fi
@@ -145,12 +153,43 @@ preview_peer() {
   local out
   if out=$(ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new -i "$FLEET_KEY" "$host" \
     "bash -lc 'om status 2>/dev/null || omarchy-server-status 2>/dev/null || { uname -sr; uptime -p; df -h / | tail -1; }'" 2>/dev/null); then
+    mkdir -p "$HEALTH_CACHE"
+    if [[ $out == *"⚠"* ]]; then
+      printf 'warn\n' >"$HEALTH_CACHE/$host"
+    else
+      printf 'ok\n' >"$HEALTH_CACHE/$host"
+    fi
     printf '%s\n' "$out"
   else
     printf '  %s● Online%s\n\n' "$green" "$reset"
     printf '  %sFleet key not authorized on %s.%s\n' "$dim" "$host" "$reset"
     printf '  Run: om fleet auth %s\n' "$host"
   fi
+}
+
+revoke_host() {
+  local host=$1 pub_body
+  if [[ ! -f $FLEET_KEY.pub ]]; then
+    echo "No Fleet key exists on this machine." >&2
+    return 1
+  fi
+  pub_body=$(awk '{print $2}' "$FLEET_KEY.pub")
+  if [[ -z $pub_body ]]; then
+    echo "Could not read public key from $FLEET_KEY.pub." >&2
+    return 1
+  fi
+  ssh -i "$FLEET_KEY" "$host" "bash -s" -- "$pub_body" <<'EOF'
+set -euo pipefail
+key=$1
+ak="$HOME/.ssh/authorized_keys"
+[[ -f $ak ]] || exit 0
+tmp=$(mktemp "$HOME/.ssh/authorized_keys.XXXXXX")
+chmod 600 "$tmp"
+grep -Fv -- "$key" "$ak" >"$tmp" || true
+mv -f -- "$tmp" "$ak"
+EOF
+  rm -f -- "$HEALTH_CACHE/$host"
+  echo "✓ Revoked this machine's Fleet key on $host."
 }
 
 pick_peer() {
@@ -235,6 +274,14 @@ case $cmd in
     ensure_key
     ssh-copy-id -i "$FLEET_KEY.pub" "$host"
     ;;
+  revoke)
+    host=${2:-}
+    if [[ -z $host ]]; then
+      echo "Usage: omarchy fleet revoke <host>" >&2
+      exit 1
+    fi
+    revoke_host "$host"
+    ;;
   ssh | agent | update)
     host=${2:-}
     if [[ -z $host ]]; then
@@ -244,7 +291,7 @@ case $cmd in
     connect "$cmd" "$host"
     ;;
   *)
-    echo "Usage: omarchy fleet [list|key|auth <host>|ssh <host>|agent <host>|update <host>]" >&2
+    echo "Usage: omarchy fleet [list|key|auth <host>|revoke <host>|ssh <host>|agent <host>|update <host>]" >&2
     exit 1
     ;;
 esac

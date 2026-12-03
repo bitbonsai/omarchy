@@ -53,10 +53,38 @@ else
 fi
 
 disk_used=$(df --output=pcent / | tail -1 | tr -dc '0-9')
-if (( disk_used < 90 )); then
+disk_problem=""
+if (( disk_used >= 85 )); then
+  disk_problem="The system disk is ${disk_used}% full"
+fi
+
+if [[ -z $disk_problem ]] && omarchy-cmd-present smartctl; then
+  while read -r dev; do
+    [[ -b /dev/$dev ]] || continue
+    smart_rc=0
+    smart_out=$(sudo -n smartctl -H "/dev/$dev" 2>/dev/null) || smart_rc=$?
+    if (( smart_rc & 8 )) || [[ $smart_out == *"FAILED!"* ]]; then
+      disk_problem="SMART health check failed on /dev/$dev — back up and replace soon"
+      break
+    fi
+  done < <(lsblk -ndo NAME,TYPE 2>/dev/null | awk '$2 == "disk" && $1 ~ /^(nvme|sd|hd)/ { print $1 }')
+fi
+
+if [[ -z $disk_problem ]]; then
   check Disk
 else
-  check Disk "The system disk is ${disk_used}% full"
+  check Disk "$disk_problem"
+fi
+
+# TPM unlock status on encrypted installs.
+root_source=$(findmnt -no SOURCE / 2>/dev/null | sed 's/\[.*//')
+if [[ $root_source == /dev/mapper/* ]]; then
+  luks_dev=$(sudo -n cryptsetup status "${root_source#/dev/mapper/}" 2>/dev/null | awk -F: '/^[[:space:]]*device:/ { gsub(/^[[:space:]]+/, "", $2); print $2 }')
+  if [[ -n $luks_dev ]] && sudo -n cryptsetup luksDump "$luks_dev" 2>/dev/null | grep -q 'systemd-tpm2'; then
+    check "TPM unlock"
+  elif [[ -r /sys/class/tpm/tpm0/tpm_version_major && $(</sys/class/tpm/tpm0/tpm_version_major) == "2" ]]; then
+    check "TPM unlock" "Encrypted disk has no TPM unlock — reboots require SSH on port 2222"
+  fi
 fi
 
 if omarchy-cmd-present podman; then

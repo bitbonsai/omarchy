@@ -2,7 +2,15 @@
 
 set -o pipefail
 
-OMARCHY_BIN_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+OMARCHY_BIN_DIR=$(cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")" && pwd)
+if [[ -z ${OMARCHY_PATH:-} ]]; then
+  [[ -r /etc/omarchy.conf ]] && source /etc/omarchy.conf
+  export OMARCHY_PATH="${OMARCHY_PATH:-$(dirname -- "$OMARCHY_BIN_DIR")}"
+fi
+case ":$PATH:" in
+  *":$OMARCHY_BIN_DIR:"*) ;;
+  *) export PATH="$OMARCHY_BIN_DIR:$PATH" ;;
+esac
 METADATA_SCAN_LIMIT=80
 
 COMMAND_KEYS=()

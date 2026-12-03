@@ -23,10 +23,12 @@ inetutils
 inxi
 jq
 kernel-modules-hook
+lazydocker
 lazygit
 less
 man-db
 mise-bin
+ncdu
 networkmanager
 nvim
 omarchy-nvim
@@ -37,6 +39,8 @@ podman
 # omarchy backup restores with it.
 restic
 ripgrep
+rsync
+smartmontools
 socat
 starship
 tailscale

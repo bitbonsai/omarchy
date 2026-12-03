@@ -6,6 +6,8 @@
 
 set -euo pipefail
 
+OMARCHY_BIN_DIR=$(cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")" && pwd)
+
 popup() {
   local cmd=$1
   exec tmux display-popup -E -w 84% -h 76% -b rounded -S "fg=#3b3526" \
@@ -14,13 +16,13 @@ popup() {
 
 if (( $# == 0 )); then
   if [[ -n ${TMUX:-} && -z ${OMARCHY_IN_POPUP:-} ]]; then
-    popup "omarchy menu"
+    popup "$OMARCHY_BIN_DIR/omarchy menu"
   fi
-  exec omarchy menu
+  exec "$OMARCHY_BIN_DIR/omarchy" menu
 fi
 
 if (( $# == 1 )) && [[ $1 == "fleet" ]] && [[ -n ${TMUX:-} && -z ${OMARCHY_IN_POPUP:-} ]]; then
-  popup "omarchy fleet"
+  popup "$OMARCHY_BIN_DIR/omarchy fleet"
 fi
 
-exec omarchy "$@"
+exec "$OMARCHY_BIN_DIR/omarchy" "$@"
