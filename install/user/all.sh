@@ -1,6 +1,5 @@
 run_logged "$OMARCHY_INSTALL/user/region.sh"
 run_logged "$OMARCHY_INSTALL/user/mise-work.sh"
-run_logged "$OMARCHY_INSTALL/user/mise.sh"
 
 # Omarchy Server has no theme, browser, input method, keyring or audio to set
 # up for its owner.

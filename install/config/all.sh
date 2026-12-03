@@ -20,6 +20,7 @@ else
   run_logged "$OMARCHY_INSTALL/config/increase-lockout-limit.sh"
   run_logged "$OMARCHY_INSTALL/config/lockscreen-pam.sh"
   run_logged "$OMARCHY_INSTALL/config/docker.sh"
+  run_logged "$OMARCHY_INSTALL/config/ntsync.sh"
   run_logged "$OMARCHY_INSTALL/config/enable-services.sh"
   run_logged "$OMARCHY_INSTALL/config/firewall.sh"
 fi
