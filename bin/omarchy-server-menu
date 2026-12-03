@@ -441,8 +441,15 @@ backup() {
   mkdir -p "$state_dir"
   printf '%s\n' "$repository" >"$repo_file"
 
-  if run_padded --header "$(crumb "Storage & backups" "Back up")  $(pill_muted "$repository")" omarchy-backup "$action" "$repository" && [[ $action == "create" ]]; then
-    omarchy-done mark server-backups
+  if run_padded --header "$(crumb "Storage & backups" "Back up")  $(pill_muted "$repository")" omarchy-backup "$action" "$repository"; then
+    if [[ $action == "create" ]]; then
+      omarchy-done mark server-backups
+      if [[ ! -f /etc/omarchy/backup.conf ]] && gum confirm "Schedule daily backups (03:00) & weekly verify to this repository?"; then
+        run_padded --header "$(crumb "Storage & backups" "Schedule")  $(pill_muted "$repository")" omarchy-backup schedule "$repository"
+      fi
+    elif [[ $action == "schedule" ]]; then
+      omarchy-done mark server-backups
+    fi
   fi
   pause
 }
@@ -459,6 +466,12 @@ storage_menu() {
       fi
       if omarchy-cmd-present omarchy-backup; then
         row "" "Back up" "containers and their data" backup-create
+        if [[ -f /etc/omarchy/backup.conf ]]; then
+          row "" "Scheduled backups" "daily 03:00 · weekly verify" backup-schedule
+          row "" "Disable scheduled backups" "remove timers" backup-unschedule
+        else
+          row "" "Schedule backups" "daily 03:00 · weekly verify" backup-schedule
+        fi
         row "" "Verify a backup" "" backup-verify
         row "" "Restore a backup" "" backup-restore
       else
@@ -470,6 +483,10 @@ storage_menu() {
       disks) page disks lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS ;;
       mounts) page mounts findmnt -t nfs,nfs4,cifs,smb3,fuse.sshfs ;;
       storage-done) omarchy-done mark server-storage ;;
+      backup-unschedule)
+        run_padded --header "$(crumb "Storage & backups" "Unschedule")" omarchy-backup unschedule
+        pause
+        ;;
       backup-*) backup "${choice#backup-}" ;;
       backups-missing) clear; printf '\n  Backups are not part of Omarchy Server yet.\n'; pause ;;
     esac

@@ -76,6 +76,27 @@ if systemctl is-enabled --quiet tailscaled.service 2>/dev/null; then
   fi
 fi
 
+# Backups count once scheduled or run on this server.
+backup_etc="${OMARCHY_BACKUP_ETC_DIR:-/etc/omarchy}"
+backup_state="${OMARCHY_BACKUP_STATE_DIR:-/var/lib/omarchy}"
+if [[ -f $backup_etc/backup.conf || -f $backup_state/backup-last-ok || -f $backup_state/backup-last-fail ]]; then
+  if [[ -f $backup_state/backup-last-fail ]]; then
+    check Backups "Last backup failed — run om → Storage & backups"
+  elif [[ ! -f $backup_state/backup-last-ok ]]; then
+    check Backups "Scheduled backups have not completed a run yet"
+  else
+    backup_last_ok=$(<"$backup_state/backup-last-ok")
+    backup_now="${OMARCHY_NOW:-$(date +%s)}"
+    backup_age=$(( backup_now - backup_last_ok ))
+    if (( backup_age > 172800 )); then
+      backup_days=$(( backup_age / 86400 ))
+      check Backups "Last good backup is ${backup_days} days old"
+    else
+      check Backups
+    fi
+  fi
+fi
+
 omarchy-server-update-watch compare
 down=()
 while read -r _ name; do

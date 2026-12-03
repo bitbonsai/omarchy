@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # omarchy:summary=Back up container services to a restic repository and restore them on a new install
-# omarchy:args=<create|verify|restore> <repository> [--stop]
-# omarchy:examples=omarchy backup create /mnt/nas/omarchy-backup | omarchy backup create /mnt/nas/omarchy-backup --stop | omarchy backup verify /mnt/nas/omarchy-backup | omarchy backup restore /mnt/nas/omarchy-backup
+# omarchy:args=<create|verify|restore|schedule|unschedule> [repository] [--stop] [--yes]
+# omarchy:examples=omarchy backup create /mnt/nas/omarchy-backup | omarchy backup schedule /mnt/nas/omarchy-backup | omarchy backup verify /mnt/nas/omarchy-backup | omarchy backup restore /mnt/nas/omarchy-backup
 # omarchy:requires-sudo=true
 
 # Carries rootless Podman services across a clean install. create and verify run
@@ -25,48 +25,81 @@ set -eo pipefail
 TAG="omarchy-backup"
 MANIFEST="/run/omarchy-backup"
 NETWORK_FSTYPES=" nfs nfs4 cifs smb3 smbfs sshfs fuse.sshfs davfs 9p glusterfs ceph "
+ETC_DIR="${OMARCHY_BACKUP_ETC_DIR:-/etc/omarchy}"
+STATE_DIR="${OMARCHY_BACKUP_STATE_DIR:-/var/lib/omarchy}"
+SYSTEMD_DIR="${OMARCHY_BACKUP_SYSTEMD_DIR:-/etc/systemd/system}"
 
 usage() {
-  echo "Usage: omarchy-backup <create|verify|restore> <repository> [--stop]" >&2
+  echo "Usage: omarchy-backup <create|verify|restore|schedule|unschedule> [repository] [--stop] [--yes]" >&2
   echo >&2
-  echo "  create   Save this user's container services to a restic repository," >&2
-  echo "           then read one file back to check the backup." >&2
-  echo "  verify   Check the repository and read one file back." >&2
-  echo "  restore  Put the latest backup back on this machine." >&2
+  echo "  create      Save this user's container services to a restic repository," >&2
+  echo "              then read one file back to check the backup." >&2
+  echo "  verify      Check the repository and read one file back." >&2
+  echo "  restore     Put the latest backup back on this machine." >&2
+  echo "  schedule    Install daily backup (03:00) and weekly verify (Sun 04:00) timers." >&2
+  echo "  unschedule  Disable and remove the scheduled backup timers." >&2
   echo >&2
-  echo "  --stop   With create: stop running containers for a consistent copy," >&2
-  echo "           and start them again afterwards." >&2
+  echo "  --stop      With create or schedule: stop running containers for a consistent" >&2
+  echo "              copy, and start them again afterwards." >&2
+  echo "  --yes       Skip interactive confirmation (used by scheduled timers)." >&2
   exit 1
 }
 
 ACTION="${1:-}"
-REPO="${2:-}"
 ARGS=("$@")
+REPO=""
 STOP=0
+YES=0
+OWNER_ARG=""
 
-[[ $ACTION == "create" || $ACTION == "verify" || $ACTION == "restore" ]] || usage
-[[ -n $REPO && $REPO != -* ]] || usage
-for arg in "${@:3}"; do
-  if [[ $arg == "--stop" && $ACTION == "create" ]]; then
-    STOP=1
-  else
-    usage
-  fi
+case "$ACTION" in
+  create | verify | restore | schedule)
+    REPO="${2:-}"
+    [[ -n $REPO && $REPO != -* ]] || usage
+    shift 2
+    ;;
+  unschedule)
+    shift 1
+    ;;
+  *) usage ;;
+esac
+
+while (( $# > 0 )); do
+  case "$1" in
+    --stop)
+      [[ $ACTION == "create" || $ACTION == "schedule" ]] || usage
+      STOP=1
+      shift
+      ;;
+    --yes)
+      YES=1
+      shift
+      ;;
+    --owner)
+      [[ -n ${2:-} ]] || usage
+      OWNER_ARG="$2"
+      shift 2
+      ;;
+    *) usage ;;
+  esac
 done
 
 # Volumes, bind mounts and /etc hold files only root can read, so the work runs
 # as root on behalf of the user who called it.
-if (( EUID != 0 )); then
+if (( EUID != 0 )) && [[ -z ${OMARCHY_BACKUP_ALLOW_NONROOT:-} ]]; then
   exec sudo -- /bin/bash "$(realpath -- "${BASH_SOURCE[0]}")" "${ARGS[@]}"
 fi
 
-OWNER="${SUDO_USER:-}"
+OWNER="${OWNER_ARG:-${SUDO_USER:-}}"
+if [[ -z $OWNER && -n ${OMARCHY_BACKUP_ALLOW_NONROOT:-} ]]; then
+  OWNER="${USER:-$(id -un)}"
+fi
 if [[ -z $OWNER || $OWNER == "root" ]]; then
   echo "Run this as the user that owns the containers, not as root." >&2
   exit 1
 fi
 
-if ! command -v restic >/dev/null; then
+if [[ $ACTION != "schedule" && $ACTION != "unschedule" ]] && ! command -v restic >/dev/null; then
   echo "restic is not installed. Install it with: sudo pacman -S restic" >&2
   exit 1
 fi
@@ -74,7 +107,9 @@ fi
 OWNER_UID=$(id -u -- "$OWNER")
 OWNER_GID=$(id -g -- "$OWNER")
 OWNER_HOME=$(getent passwd "$OWNER" | cut -d: -f6)
-REPO=$(realpath -m -- "$REPO")
+if [[ -n $REPO && ! $REPO =~ ^[a-zA-Z0-9+.-]+: ]]; then
+  REPO=$(realpath -m -- "$REPO")
+fi
 cd /
 
 as_owner() {
@@ -92,18 +127,57 @@ restic_run() {
 exec 3<&0
 
 confirm() {
+  (( YES )) && return 0
   local answer
   read -r -u 3 -p "$1 [y/N] " answer || true
   [[ $answer == [yY]* ]]
 }
 
 read_password() {
+  local pw_file="${RESTIC_PASSWORD_FILE:-}"
+  if [[ -z $pw_file && $YES -eq 1 && -r $ETC_DIR/backup-password ]]; then
+    pw_file="$ETC_DIR/backup-password"
+  fi
+  if [[ -n $pw_file ]]; then
+    if [[ ! -r $pw_file ]]; then
+      echo "Cannot read password file $pw_file." >&2
+      exit 1
+    fi
+    PASSWORD=$(<"$pw_file")
+    PASSWORD=${PASSWORD%$'\n'}
+    if [[ -z $PASSWORD ]]; then
+      echo "Password file $pw_file is empty." >&2
+      exit 1
+    fi
+    return 0
+  fi
   read -r -s -u 3 -p "Password for the restic repository: " PASSWORD || true
   echo
   if [[ -z $PASSWORD ]]; then
     echo "No password given." >&2
     exit 1
   fi
+}
+
+record_backup_ok() {
+  local kind=$1 now
+  now=$(date +%s)
+  mkdir -p -- "$STATE_DIR"
+  printf '%s\n' "$now" >"$STATE_DIR/backup-last-ok"
+  chmod 644 "$STATE_DIR/backup-last-ok"
+  if [[ $kind == "verify" ]]; then
+    printf '%s\n' "$now" >"$STATE_DIR/backup-last-verify"
+    chmod 644 "$STATE_DIR/backup-last-verify"
+  fi
+  rm -f -- "$STATE_DIR/backup-last-fail"
+}
+
+record_backup_fail() {
+  local kind=$1 msg=${2:-failed} now
+  now=$(date +%s)
+  mkdir -p -- "$STATE_DIR"
+  printf '%s %s: %s\n' "$now" "$kind" "$msg" >"$STATE_DIR/backup-last-fail"
+  chmod 644 "$STATE_DIR/backup-last-fail"
 }
 
 shown() {
@@ -720,11 +794,19 @@ create_backup() {
   (( STOP )) && stop_containers
 
   { echo "$MANIFEST"; cut -f2 "$MANIFEST/items"; } >"$MANIFEST/paths"
-  restic_run backup --tag "$TAG" --files-from-verbatim "$MANIFEST/paths"
+  if ! restic_run backup --tag "$TAG" --files-from-verbatim "$MANIFEST/paths"; then
+    record_backup_fail create "restic backup failed"
+    return 1
+  fi
 
   start_again
   echo
-  verify_backup
+  if verify_backup; then
+    record_backup_ok create
+  else
+    record_backup_fail create "verify after backup failed"
+    return 1
+  fi
 }
 
 # ---------------------------------------------------------------- restore
@@ -1092,11 +1174,117 @@ restore_backup() {
   rm -rf -- "$STAGE"
 }
 
+# ---------------------------------------------------------------- schedule
+
+schedule_backup() {
+  local self stop_flag="" pw_file="$ETC_DIR/backup-password" conf_file="$ETC_DIR/backup.conf"
+  self=$(realpath -- "${BASH_SOURCE[0]}")
+  (( STOP )) && stop_flag=" --stop"
+
+  mkdir -p -- "$ETC_DIR" "$SYSTEMD_DIR"
+
+  if [[ -n ${RESTIC_PASSWORD_FILE:-} ]]; then
+    read_password
+  elif [[ -s $pw_file ]] && (( YES )); then
+    PASSWORD=$(<"$pw_file")
+    PASSWORD=${PASSWORD%$'\n'}
+  else
+    read_password
+  fi
+
+  umask 077
+  printf '%s\n' "$PASSWORD" >"$pw_file"
+  chmod 600 "$pw_file"
+  umask 022
+
+  cat >"$conf_file" <<EOF
+OWNER=$OWNER
+REPO=$REPO
+STOP=$STOP
+EOF
+  chmod 644 "$conf_file"
+
+  cat >"$SYSTEMD_DIR/omarchy-backup.service" <<EOF
+[Unit]
+Description=Omarchy Server scheduled backup
+After=network-online.target local-fs.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=RESTIC_PASSWORD_FILE=$pw_file
+ExecStart=/bin/bash $self create $REPO --owner $OWNER --yes$stop_flag
+EOF
+
+  cat >"$SYSTEMD_DIR/omarchy-backup.timer" <<EOF
+[Unit]
+Description=Run Omarchy Server backup daily
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  cat >"$SYSTEMD_DIR/omarchy-backup-verify.service" <<EOF
+[Unit]
+Description=Omarchy Server scheduled backup verify
+After=network-online.target local-fs.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=RESTIC_PASSWORD_FILE=$pw_file
+ExecStart=/bin/bash $self verify $REPO --owner $OWNER --yes
+EOF
+
+  cat >"$SYSTEMD_DIR/omarchy-backup-verify.timer" <<EOF
+[Unit]
+Description=Verify Omarchy Server backup weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now omarchy-backup.timer omarchy-backup-verify.timer
+
+  echo "✓ Scheduled daily backup (03:00) and weekly verify (Sun 04:00) to $REPO."
+  echo "  Password stored in $pw_file (root-only)."
+}
+
+unschedule_backup() {
+  systemctl disable --now omarchy-backup.timer omarchy-backup-verify.timer 2>/dev/null || true
+  rm -f -- \
+    "$SYSTEMD_DIR/omarchy-backup.service" \
+    "$SYSTEMD_DIR/omarchy-backup.timer" \
+    "$SYSTEMD_DIR/omarchy-backup-verify.service" \
+    "$SYSTEMD_DIR/omarchy-backup-verify.timer" \
+    "$ETC_DIR/backup.conf" \
+    "$ETC_DIR/backup-password"
+  systemctl daemon-reload 2>/dev/null || true
+  echo "✓ Scheduled backups removed."
+}
+
 case "$ACTION" in
 create) create_backup ;;
 verify)
   read_password
-  verify_backup
+  if verify_backup; then
+    record_backup_ok verify
+  else
+    record_backup_fail verify "verify failed"
+    exit 1
+  fi
   ;;
 restore) restore_backup ;;
+schedule) schedule_backup ;;
+unschedule) unschedule_backup ;;
 esac
